@@ -1,0 +1,1 @@
+# doinik-somaj-autopost
