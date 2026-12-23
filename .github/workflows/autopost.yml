@@ -2,8 +2,8 @@ name: Auto Post to Doinik Somaj
 
 on:
   schedule:
-    - cron: '0 */2 * * *' # প্রতি ২ ঘণ্টা পর পর অটোমেটিক চেক ও পোস্ট করবে
-  workflow_dispatch: # ম্যানুয়ালি টেস্ট রান করার বাটন
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -20,15 +20,21 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Fetch and Auto-Post to Facebook
+      - name: Install Playwright Chromium
+        run: |
+          npm init -y
+          npm install playwright
+          npx playwright install chromium --with-deps
+
+      - name: Generate RSS and Auto-Post to Facebook
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
         run: node autopost.js
 
-      - name: Save Posted History
+      - name: Save RSS Feeds and History
         run: |
           git config --global user.name 'GitHub Actions Bot'
           git config --global user.email 'actions@github.com'
-          git add posted_history.json || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update posted history [skip ci]" && git push)
+          git add posted_history.json feeds/ || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update RSS feeds and history [skip ci]" && git push)
