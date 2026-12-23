@@ -8,13 +8,14 @@ const PAGE_TOKEN = process.env.FB_PAGE_TOKEN;
 const GRAPH_VERSION = 'v27.0';
 const HISTORY_FILE = 'posted_history.json';
 const FEEDS_DIR = 'feeds';
-const MAX_POSTS_PER_RUN = 2; // প্রতি রানে সর্বোচ্চ ২টি পোস্ট
+const MAX_POSTS_PER_RUN = 2; // প্রতি ৩০ মিনিটের রানে সর্বোচ্চ ২টি পোস্ট (স্প্যাম এড়াতে)
 
 const SOURCE_PAGES = [
   { id: 'Chileykotha26', url: 'https://www.facebook.com/Chileykotha26' },
   { id: 'Smritirshohor.Xd', url: 'https://www.facebook.com/Smritirshohor.Xd' },
   { id: '100095732701456', url: 'https://www.facebook.com/profile.php?id=100095732701456' },
-  { id: 'Ignore.co', url: 'https://www.facebook.com/Ignore.co' }
+  { id: 'Ignore.co', url: 'https://www.facebook.com/Ignore.co' },
+  { id: 'behulaXd', url: 'https://www.facebook.com/behulaXd' }
 ];
 
 function escapeXml(str = '') {
@@ -57,10 +58,99 @@ ${itemsXml}
 </rss>`;
 }
 
+async function dismissPopups(page) {
+  await page.keyboard.press('Escape').catch(() => {});
+  const closeBtn = page.locator(
+    'div[role="dialog"] div[aria-label="Close"], div[aria-label="Close"], button[aria-label="Close"]'
+  ).first();
+  if (await closeBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await closeBtn.click().catch(() => {});
+    await page.waitForTimeout(800);
+  }
+  await page.evaluate(() => {
+    let removed = false;
+    document.querySelectorAll('div[role="dialog"]').forEach((el) => {
+      if (/log in|see more on facebook|create new account/i.test(el.innerText || '')) {
+        el.remove();
+        removed = true;
+      }
+    });
+    if (removed) {
+      document.documentElement.style.overflow = 'auto';
+      document.body.style.overflow = 'auto';
+    }
+  }).catch(() => {});
+}
+
+async function extractVisiblePosts(page) {
+  return page.evaluate(() => {
+    const allArticles = Array.from(document.querySelectorAll('div[role="article"]'));
+    const topArticles = allArticles.filter((el) => !el.parentElement?.closest('div[role="article"]'));
+
+    const results = [];
+    for (const article of topArticles.slice(0, 12)) {
+      // ভিডিও ও রিলস বাদ দেওয়া
+      const hasVideo =
+        !!article.querySelector('video') ||
+        Array.from(article.querySelectorAll('a[href]')).some((a) =>
+          /\/videos\/|\/reel\/|\/watch\/|watch\?v=/i.test(a.href)
+        );
+      if (hasVideo) continue;
+
+      // ক্যাপশন বের করা
+      let caption = '';
+      const msgEl = article.querySelector('[data-ad-preview="message"], [data-ad-comet-preview="message"]');
+      if (msgEl) {
+        caption = msgEl.innerText.trim();
+      } else {
+        const textBlocks = Array.from(article.querySelectorAll('div[dir="auto"]'))
+          .filter((d) => !d.closest('a, button, form, [aria-label*="Comment"]'))
+          .map((d) => d.innerText.trim())
+          .filter(
+            (t) =>
+              t.length > 5 &&
+              !/^(Like|Comment|Share|Send|Follow|See more|Most relevant|All reactions)$/i.test(t)
+          );
+        caption = [...new Set(textBlocks)].join('\n').trim();
+      }
+
+      // বড় ছবি খোঁজা (প্রোফাইল আইকন ও ইমোজি বাদ দিয়ে)
+      let imageUrl = null;
+      const imgs = Array.from(article.querySelectorAll('img[src*="scontent"]'));
+      for (const img of imgs) {
+        if (img.closest('svg') || /emoji\.php|rsrc\.php|p40x40|p50x50|s40x40|s60x60/i.test(img.src)) {
+          continue;
+        }
+        const rect = img.getBoundingClientRect();
+        const w = Math.max(img.naturalWidth || 0, img.width || 0, rect.width || 0);
+        const h = Math.max(img.naturalHeight || 0, img.height || 0, rect.height || 0);
+        if (w >= 200 && h >= 150) {
+          imageUrl = img.src;
+          break;
+        }
+      }
+
+      // পোস্টের লিংক খোঁজা
+      let postLink = '';
+      const linkEl = Array.from(article.querySelectorAll('a[href]')).find((a) =>
+        /\/posts\/|\/photos\/|\/photo\/|photo\.php|story_fbid|pfbid|permalink\.php/i.test(a.href)
+      );
+      if (linkEl) {
+        postLink = linkEl.href.split('&__cft__')[0].split('?__cft__')[0];
+      }
+
+      if (!caption && !imageUrl) continue;
+      results.push({ caption, imageUrl, link: postLink });
+    }
+    return results;
+  });
+}
+
 async function scrapePage(browser, pageInfo) {
   const context = await browser.newContext({
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    viewport: { width: 1280, height: 900 },
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    viewport: { width: 1280, height: 950 },
     locale: 'en-US'
   });
   const page = await context.newPage();
@@ -69,99 +159,54 @@ async function scrapePage(browser, pageInfo) {
     console.log(`\n--- Opening: ${pageInfo.url} ---`);
     await page.goto(pageInfo.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForTimeout(4500);
-
-    // লগইন পপ-আপ এলে বন্ধ করার চেষ্টা
-    await page.keyboard.press('Escape').catch(() => {});
-    const closeBtn = page.locator('div[aria-label="Close"], button[aria-label="Close"]').first();
-    if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await closeBtn.click().catch(() => {});
-      await page.waitForTimeout(1000);
-    }
+    await dismissPopups(page);
 
     const currentUrl = page.url();
     const title = await page.title();
     console.log(`Loaded Title: ${title} | URL: ${currentUrl}`);
 
-    if (currentUrl.includes('/login') || /log in|login/i.test(title)) {
+    if (currentUrl.includes('/login') || /^log in|^login/i.test(title.trim())) {
       console.warn(`⚠️ Facebook login wall blocked: ${pageInfo.id}`);
       return [];
     }
 
-    // পোস্ট ও ছবি লোড করার জন্য কিছুটা স্ক্রল করা
+    const collected = new Map();
+
+    const addPosts = (rawPosts) => {
+      for (const p of rawPosts) {
+        const fingerprint =
+          p.link ||
+          `${pageInfo.id}|${p.caption.slice(0, 120)}|${(p.imageUrl || '').split('?')[0].split('/').pop()}`;
+        const id = `${pageInfo.id}_${crypto.createHash('sha256').update(fingerprint).digest('hex').slice(0, 24)}`;
+        if (!collected.has(id)) {
+          collected.set(id, {
+            id,
+            pageId: pageInfo.id,
+            caption: p.caption,
+            imageUrl: p.imageUrl,
+            link: p.link || pageInfo.url
+          });
+        }
+      }
+    };
+
+    // প্রথমে স্ক্রল না করেই একদম উপরের নতুন পোস্টগুলো নেওয়া
+    addPosts(await extractVisiblePosts(page));
+
+    // এরপর ধাপে ধাপে স্ক্রল করে বাকি সাম্প্রতিক পোস্টগুলো নেওয়া
     for (let i = 0; i < 3; i++) {
-      await page.evaluate(() => window.scrollBy(0, 1100));
-      await page.waitForTimeout(1800);
+      await page.evaluate(() => window.scrollBy(0, 950));
+      await page.waitForTimeout(2000);
+      await dismissPopups(page);
+      addPosts(await extractVisiblePosts(page));
+      if (collected.size >= 10) break;
     }
 
-    const rawPosts = await page.evaluate(() => {
-      const allArticles = Array.from(document.querySelectorAll('div[role="article"]'));
-      const topArticles = allArticles.filter((el) => !el.parentElement?.closest('div[role="article"]'));
-
-      const results = [];
-      for (const article of topArticles.slice(0, 10)) {
-        // ভিডিও ও রিলস বাদ দেওয়া
-        const hasVideo =
-          !!article.querySelector('video') ||
-          Array.from(article.querySelectorAll('a[href]')).some((a) =>
-            /\/videos\/|\/reel\/|\/watch/i.test(a.href)
-          );
-        if (hasVideo) continue;
-
-        // ক্যাপশন বের করা
-        let caption = '';
-        const msgEl = article.querySelector('[data-ad-preview="message"], [data-ad-comet-preview="message"]');
-        if (msgEl) {
-          caption = msgEl.innerText.trim();
-        } else {
-          const textBlocks = Array.from(article.querySelectorAll('div[dir="auto"]'))
-            .filter((d) => !d.closest('a, button, form'))
-            .map((d) => d.innerText.trim())
-            .filter((t) => t.length > 5 && !/^(Like|Comment|Share|Send|See more)$/i.test(t));
-          caption = [...new Set(textBlocks)].join('\n').trim();
-        }
-
-        // বড় ছবি খোঁজা (প্রোফাইল আইকন ও ইমোজি বাদ দিয়ে)
-        let imageUrl = null;
-        const imgs = Array.from(article.querySelectorAll('img[src*="scontent"]'));
-        for (const img of imgs) {
-          const w = img.naturalWidth || img.width || 0;
-          const h = img.naturalHeight || img.height || 0;
-          if (w >= 200 && h >= 150) {
-            imageUrl = img.src;
-            break;
-          }
-        }
-
-        // পোস্টের লিংক খোঁজা
-        let postLink = '';
-        const linkEl = Array.from(article.querySelectorAll('a[href]')).find((a) =>
-          /\/posts\/|\/photos\/|story_fbid|pfbid|permalink\.php/i.test(a.href)
-        );
-        if (linkEl) {
-          postLink = linkEl.href.split('&__cft__')[0].split('?__cft__')[0];
-        }
-
-        if (!caption && !imageUrl) continue;
-        results.push({ caption, imageUrl, link: postLink });
-      }
-      return results;
-    });
-
-    console.log(`Found ${rawPosts.length} non-video posts on ${pageInfo.id}`);
-
-    return rawPosts.map((p) => {
-      const fingerprint = p.link || `${pageInfo.id}|${p.caption.slice(0, 120)}|${(p.imageUrl || '').split('?')[0].split('/').pop()}`;
-      const id = crypto.createHash('sha256').update(fingerprint).digest('hex').slice(0, 24);
-      return {
-        id: `${pageInfo.id}_${id}`,
-        pageId: pageInfo.id,
-        caption: p.caption,
-        imageUrl: p.imageUrl,
-        link: p.link || pageInfo.url
-      };
-    });
+    const finalPosts = Array.from(collected.values()).slice(0, 10);
+    console.log(`✅ Found ${finalPosts.length} non-video posts on ${pageInfo.id}`);
+    return finalPosts;
   } catch (err) {
-    console.error(`Error scraping ${pageInfo.id}:`, err.message);
+    console.error(`❌ Error scraping ${pageInfo.id}:`, err.message);
     return [];
   } finally {
     await context.close();
@@ -189,7 +234,7 @@ async function postToFacebook(item) {
         });
         const data = await fbRes.json();
         if (data.id) {
-          console.log(`✅ Posted photo! FB ID: ${data.id}`);
+          console.log(`✅ Posted photo from ${item.pageId}! FB ID: ${data.id}`);
           return true;
         }
         console.warn('Direct upload failed:', JSON.stringify(data));
@@ -209,7 +254,7 @@ async function postToFacebook(item) {
     });
     const data2 = await fbRes2.json();
     if (data2.id) {
-      console.log(`✅ Posted photo via URL! FB ID: ${data2.id}`);
+      console.log(`✅ Posted photo via URL from ${item.pageId}! FB ID: ${data2.id}`);
       return true;
     }
     console.error('Photo post failed:', JSON.stringify(data2));
@@ -227,7 +272,7 @@ async function postToFacebook(item) {
   });
   const data = await fbRes.json();
   if (data.id) {
-    console.log(`✅ Posted text! FB ID: ${data.id}`);
+    console.log(`✅ Posted text from ${item.pageId}! FB ID: ${data.id}`);
     return true;
   }
   console.error('Text post failed:', JSON.stringify(data));
@@ -247,29 +292,44 @@ async function main() {
   const historySet = new Set(history);
 
   const browser = await chromium.launch({ headless: true });
-  const allNewItems = [];
+  const newItemsByPage = [];
 
   try {
     for (const pageInfo of SOURCE_PAGES) {
       const items = await scrapePage(browser, pageInfo);
-
-      // প্রতিটি পেজের জন্য আলাদা RSS (.xml) ফাইল তৈরি ও সেভ করা
-      const xml = buildRssXml(pageInfo, items);
       const xmlPath = path.join(FEEDS_DIR, `${pageInfo.id}.xml`);
-      fs.writeFileSync(xmlPath, xml, 'utf8');
-      console.log(`📄 Saved RSS feed: ${xmlPath}`);
 
-      for (const item of items) {
-        if (!historySet.has(item.id)) {
-          allNewItems.push(item);
-        }
+      // কোনো রানে ০টি পোস্ট এলে আগের ভালো RSS ফাইল নষ্ট না করা
+      if (items.length > 0 || !fs.existsSync(xmlPath)) {
+        const xml = buildRssXml(pageInfo, items);
+        fs.writeFileSync(xmlPath, xml, 'utf8');
+        console.log(`📄 Saved RSS feed: ${xmlPath} (${items.length} items)`);
+      } else {
+        console.log(`⚠️ Kept previous RSS feed for ${pageInfo.id} (0 items fetched this run)`);
+      }
+
+      const freshItems = items.filter((item) => !historySet.has(item.id));
+      console.log(
+        `📊 ${pageInfo.id}: মোট ${items.length} | নতুন ${freshItems.length} | আগে পোস্ট/দেখা ${items.length - freshItems.length}`
+      );
+      if (freshItems.length > 0) {
+        newItemsByPage.push(freshItems);
       }
     }
   } finally {
     await browser.close();
   }
 
-  console.log(`\nTotal new non-video items found: ${allNewItems.length}`);
+  // সব পেজ থেকে সমানভাবে ১টি করে নতুন পোস্ট সাজানো (Round-Robin)
+  const allNewItems = [];
+  const maxLen = Math.max(0, ...newItemsByPage.map((arr) => arr.length));
+  for (let i = 0; i < maxLen; i++) {
+    for (const pageItems of newItemsByPage) {
+      if (pageItems[i]) allNewItems.push(pageItems[i]);
+    }
+  }
+
+  console.log(`\nTotal new non-video items across all pages: ${allNewItems.length}`);
   if (allNewItems.length === 0) {
     console.log('No new posts to publish.');
     return;
