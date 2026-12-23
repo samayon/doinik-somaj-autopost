@@ -1,139 +1,180 @@
 const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { chromium } = require('playwright');
 
 const PAGE_ID = process.env.FB_PAGE_ID;
 const PAGE_TOKEN = process.env.FB_PAGE_TOKEN;
 const GRAPH_VERSION = 'v27.0';
 const HISTORY_FILE = 'posted_history.json';
-const MAX_POSTS_PER_RUN = 2; // প্রতি রানে সর্বোচ্চ ২টি পোস্ট করবে (স্প্যাম এড়াতে)
+const FEEDS_DIR = 'feeds';
+const MAX_POSTS_PER_RUN = 2; // প্রতি রানে সর্বোচ্চ ২টি পোস্ট
 
-// আপনার ৪টি সোর্স ফেসবুক পেজ
 const SOURCE_PAGES = [
-  'Smritirshohor.Xd',
-  '100095732701456',
-  'Ignore.co',
-  'Chileykotha26'
+  { id: 'Chileykotha26', url: 'https://www.facebook.com/Chileykotha26' },
+  { id: 'Smritirshohor.Xd', url: 'https://www.facebook.com/Smritirshohor.Xd' },
+  { id: '100095732701456', url: 'https://www.facebook.com/profile.php?id=100095732701456' },
+  { id: 'Ignore.co', url: 'https://www.facebook.com/Ignore.co' }
 ];
 
-// ব্যাকআপসহ RSSHub পাবলিক সার্ভার তালিকা
-const RSSHUB_INSTANCES = [
-  'https://rsshub.app',
-  'https://rsshub.rssforever.com',
-  'https://rsshub.feeded.xyz',
-  'https://hub.slarker.me'
-];
-
-function decodeEntities(str) {
-  if (!str) return '';
+function escapeXml(str = '') {
   return str
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
 }
 
-function extractTag(block, tag) {
-  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i');
-  const match = block.match(regex);
-  if (!match) return '';
-  return match[1].replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, '$1').trim();
+function buildRssXml(pageInfo, items) {
+  const now = new Date().toUTCString();
+  const itemsXml = items.map((item) => {
+    const title = escapeXml((item.caption || 'New Photo Post').split('\n')[0].slice(0, 90));
+    const link = escapeXml(item.link || pageInfo.url);
+    const descHtml = `${item.imageUrl ? `<img src="${item.imageUrl}" /><br/>` : ''}${(item.caption || '').replace(/\n/g, '<br/>')}`;
+    const enclosure = item.imageUrl
+      ? `<enclosure url="${escapeXml(item.imageUrl)}" type="image/jpeg" />`
+      : '';
+    return `    <item>
+      <title>${title}</title>
+      <link>${link}</link>
+      <guid isPermaLink="false">${escapeXml(item.id)}</guid>
+      <pubDate>${now}</pubDate>
+      <description><![CDATA[${descHtml}]]></description>
+      ${enclosure}
+    </item>`;
+  }).join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>${escapeXml(pageInfo.id)} - Facebook Feed</title>
+    <link>${escapeXml(pageInfo.url)}</link>
+    <description>Auto-generated GitHub RSS feed for ${escapeXml(pageInfo.id)}</description>
+    <lastBuildDate>${now}</lastBuildDate>
+${itemsXml}
+  </channel>
+</rss>`;
 }
 
-function isVideoItem(itemBlock) {
-  return (
-    /<video/i.test(itemBlock) ||
-    /facebook\.com\/watch/i.test(itemBlock) ||
-    /\/videos\//i.test(itemBlock) ||
-    /\/reel\//i.test(itemBlock) ||
-    /type=["']video/i.test(itemBlock) ||
-    /video\.xx\.fbcdn\.net/i.test(itemBlock)
-  );
-}
+async function scrapePage(browser, pageInfo) {
+  const context = await browser.newContext({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    viewport: { width: 1280, height: 900 },
+    locale: 'en-US'
+  });
+  const page = await context.newPage();
 
-function parseItems(xml, pageId) {
-  const items = [];
-  const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+  try {
+    console.log(`\n--- Opening: ${pageInfo.url} ---`);
+    await page.goto(pageInfo.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.waitForTimeout(4500);
 
-  for (const block of itemMatches) {
-    if (isVideoItem(block)) continue; // ভিডিও ও রিলস বাদ
-
-    const guid = decodeEntities(extractTag(block, 'guid') || extractTag(block, 'link'));
-    if (!guid) continue;
-
-    let rawDesc = extractTag(block, 'description');
-    if (rawDesc.includes('&lt;')) {
-      rawDesc = decodeEntities(rawDesc);
+    // লগইন পপ-আপ এলে বন্ধ করার চেষ্টা
+    await page.keyboard.press('Escape').catch(() => {});
+    const closeBtn = page.locator('div[aria-label="Close"], button[aria-label="Close"]').first();
+    if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await closeBtn.click().catch(() => {});
+      await page.waitForTimeout(1000);
     }
 
-    // ছবি খোঁজা (ফেসবুকের ছোট ইমোজি আইকন বাদ দিয়ে)
-    let imageUrl = null;
-    const imgMatches = [...rawDesc.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)];
-    for (const m of imgMatches) {
-      const candidate = m[1].replace(/&amp;/g, '&');
-      if (!/emoji\.php|\/rsrc\.php/i.test(candidate)) {
-        imageUrl = candidate;
-        break;
-      }
+    const currentUrl = page.url();
+    const title = await page.title();
+    console.log(`Loaded Title: ${title} | URL: ${currentUrl}`);
+
+    if (currentUrl.includes('/login') || /log in|login/i.test(title)) {
+      console.warn(`⚠️ Facebook login wall blocked: ${pageInfo.id}`);
+      return [];
     }
 
-    if (!imageUrl) {
-      const encMatch = block.match(/<enclosure[^>]+url=["']([^"']+)["'][^>]+type=["']image/i);
-      if (encMatch) imageUrl = encMatch[1].replace(/&amp;/g, '&');
+    // পোস্ট ও ছবি লোড করার জন্য কিছুটা স্ক্রল করা
+    for (let i = 0; i < 3; i++) {
+      await page.evaluate(() => window.scrollBy(0, 1100));
+      await page.waitForTimeout(1800);
     }
 
-    // ক্যাপশন পরিষ্কার করা
-    let caption = rawDesc
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/p>/gi, '\n\n')
-      .replace(/<[^>]+>/g, '');
-    caption = decodeEntities(caption).replace(/\n{3,}/g, '\n\n').trim();
+    const rawPosts = await page.evaluate(() => {
+      const allArticles = Array.from(document.querySelectorAll('div[role="article"]'));
+      const topArticles = allArticles.filter((el) => !el.parentElement?.closest('div[role="article"]'));
 
-    if (!caption) {
-      caption = decodeEntities(extractTag(block, 'title')).trim();
-    }
+      const results = [];
+      for (const article of topArticles.slice(0, 10)) {
+        // ভিডিও ও রিলস বাদ দেওয়া
+        const hasVideo =
+          !!article.querySelector('video') ||
+          Array.from(article.querySelectorAll('a[href]')).some((a) =>
+            /\/videos\/|\/reel\/|\/watch/i.test(a.href)
+          );
+        if (hasVideo) continue;
 
-    if (!caption && !imageUrl) continue;
-
-    items.push({ id: guid, pageId, caption, imageUrl });
-  }
-  return items;
-}
-
-async function fetchRss(pageId) {
-  for (const instance of RSSHUB_INSTANCES) {
-    const url = `${instance}/facebook/page/${pageId}`;
-    try {
-      console.log(`Fetching: ${url}`);
-      const res = await fetch(url, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(15000)
-      });
-      if (res.ok) {
-        const text = await res.text();
-        if (text.includes('<rss') && text.includes('<channel>')) {
-          console.log(`Success: ${pageId} via ${instance}`);
-          return text;
+        // ক্যাপশন বের করা
+        let caption = '';
+        const msgEl = article.querySelector('[data-ad-preview="message"], [data-ad-comet-preview="message"]');
+        if (msgEl) {
+          caption = msgEl.innerText.trim();
+        } else {
+          const textBlocks = Array.from(article.querySelectorAll('div[dir="auto"]'))
+            .filter((d) => !d.closest('a, button, form'))
+            .map((d) => d.innerText.trim())
+            .filter((t) => t.length > 5 && !/^(Like|Comment|Share|Send|See more)$/i.test(t));
+          caption = [...new Set(textBlocks)].join('\n').trim();
         }
+
+        // বড় ছবি খোঁজা (প্রোফাইল আইকন ও ইমোজি বাদ দিয়ে)
+        let imageUrl = null;
+        const imgs = Array.from(article.querySelectorAll('img[src*="scontent"]'));
+        for (const img of imgs) {
+          const w = img.naturalWidth || img.width || 0;
+          const h = img.naturalHeight || img.height || 0;
+          if (w >= 200 && h >= 150) {
+            imageUrl = img.src;
+            break;
+          }
+        }
+
+        // পোস্টের লিংক খোঁজা
+        let postLink = '';
+        const linkEl = Array.from(article.querySelectorAll('a[href]')).find((a) =>
+          /\/posts\/|\/photos\/|story_fbid|pfbid|permalink\.php/i.test(a.href)
+        );
+        if (linkEl) {
+          postLink = linkEl.href.split('&__cft__')[0].split('?__cft__')[0];
+        }
+
+        if (!caption && !imageUrl) continue;
+        results.push({ caption, imageUrl, link: postLink });
       }
-    } catch (err) {
-      console.warn(`Failed (${instance}): ${err.message}`);
-    }
+      return results;
+    });
+
+    console.log(`Found ${rawPosts.length} non-video posts on ${pageInfo.id}`);
+
+    return rawPosts.map((p) => {
+      const fingerprint = p.link || `${pageInfo.id}|${p.caption.slice(0, 120)}|${(p.imageUrl || '').split('?')[0].split('/').pop()}`;
+      const id = crypto.createHash('sha256').update(fingerprint).digest('hex').slice(0, 24);
+      return {
+        id: `${pageInfo.id}_${id}`,
+        pageId: pageInfo.id,
+        caption: p.caption,
+        imageUrl: p.imageUrl,
+        link: p.link || pageInfo.url
+      };
+    });
+  } catch (err) {
+    console.error(`Error scraping ${pageInfo.id}:`, err.message);
+    return [];
+  } finally {
+    await context.close();
   }
-  return null;
 }
 
 async function postToFacebook(item) {
-  // ১. ছবি থাকলে সরাসরি ছবি ডাউনলোড করে আপলোড করার চেষ্টা
   if (item.imageUrl) {
     try {
       const imgRes = await fetch(item.imageUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
         signal: AbortSignal.timeout(15000)
       });
-
       if (imgRes.ok) {
         const buffer = await imgRes.arrayBuffer();
         const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
@@ -148,16 +189,15 @@ async function postToFacebook(item) {
         });
         const data = await fbRes.json();
         if (data.id) {
-          console.log(`Posted photo successfully! FB ID: ${data.id}`);
+          console.log(`✅ Posted photo! FB ID: ${data.id}`);
           return true;
         }
-        console.warn('Direct upload failed, trying URL method:', JSON.stringify(data));
+        console.warn('Direct upload failed:', JSON.stringify(data));
       }
     } catch (err) {
-      console.warn('Image fetch failed, trying URL method:', err.message);
+      console.warn('Image download failed:', err.message);
     }
 
-    // ২. ব্যাকআপ হিসেবে URL দিয়ে ছবি পোস্টের চেষ্টা
     const urlBody = new URLSearchParams({
       url: item.imageUrl,
       caption: item.caption || '',
@@ -169,14 +209,13 @@ async function postToFacebook(item) {
     });
     const data2 = await fbRes2.json();
     if (data2.id) {
-      console.log(`Posted photo via URL! FB ID: ${data2.id}`);
+      console.log(`✅ Posted photo via URL! FB ID: ${data2.id}`);
       return true;
     }
     console.error('Photo post failed:', JSON.stringify(data2));
     if (!item.caption) return false;
   }
 
-  // ৩. শুধু টেক্সট পোস্ট (অথবা ছবির লিংক কাজ না করলে টেক্সট ব্যাকআপ)
   if (!item.caption) return false;
   const textBody = new URLSearchParams({
     message: item.caption,
@@ -188,7 +227,7 @@ async function postToFacebook(item) {
   });
   const data = await fbRes.json();
   if (data.id) {
-    console.log(`Posted text successfully! FB ID: ${data.id}`);
+    console.log(`✅ Posted text! FB ID: ${data.id}`);
     return true;
   }
   console.error('Text post failed:', JSON.stringify(data));
@@ -201,38 +240,46 @@ async function main() {
     process.exit(1);
   }
 
+  fs.mkdirSync(FEEDS_DIR, { recursive: true });
+
   const isFirstRun = !fs.existsSync(HISTORY_FILE);
-  let history = isFirstRun ? [] : JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
+  const history = isFirstRun ? [] : JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
   const historySet = new Set(history);
 
+  const browser = await chromium.launch({ headless: true });
   const allNewItems = [];
-  for (const pageId of SOURCE_PAGES) {
-    const xml = await fetchRss(pageId);
-    if (!xml) continue;
-    const parsed = parseItems(xml, pageId);
-    for (const item of parsed) {
-      if (!historySet.has(item.id)) {
-        allNewItems.push(item);
+
+  try {
+    for (const pageInfo of SOURCE_PAGES) {
+      const items = await scrapePage(browser, pageInfo);
+
+      // প্রতিটি পেজের জন্য আলাদা RSS (.xml) ফাইল তৈরি ও সেভ করা
+      const xml = buildRssXml(pageInfo, items);
+      const xmlPath = path.join(FEEDS_DIR, `${pageInfo.id}.xml`);
+      fs.writeFileSync(xmlPath, xml, 'utf8');
+      console.log(`📄 Saved RSS feed: ${xmlPath}`);
+
+      for (const item of items) {
+        if (!historySet.has(item.id)) {
+          allNewItems.push(item);
+        }
       }
     }
+  } finally {
+    await browser.close();
   }
 
-  console.log(`Total new non-video items found: ${allNewItems.length}`);
-
+  console.log(`\nTotal new non-video items found: ${allNewItems.length}`);
   if (allNewItems.length === 0) {
     console.log('No new posts to publish.');
     return;
   }
 
   if (isFirstRun) {
-    // প্রথম রানে শুধু ১টি নতুন পোস্ট টেস্ট হিসেবে পাবলিশ করে বাকি পুরনো পোস্টগুলো হিস্ট্রিতে সেভ করবে
-    console.log('First run detected: publishing 1 test post and marking older posts as seen.');
-    const firstItem = allNewItems[0];
-    const ok = await postToFacebook(firstItem);
+    console.log('First run: publishing 1 test post and saving older items to history.');
+    const ok = await postToFacebook(allNewItems[0]);
     if (ok) {
-      for (const item of allNewItems) {
-        historySet.add(item.id);
-      }
+      for (const item of allNewItems) historySet.add(item.id);
     }
   } else {
     let postedCount = 0;
@@ -242,12 +289,11 @@ async function main() {
       if (ok) {
         historySet.add(item.id);
         postedCount++;
-        await new Promise((r) => setTimeout(r, 5000)); // ৫ সেকেন্ড বিরতি
+        await new Promise((r) => setTimeout(r, 5000));
       }
     }
   }
 
-  // সর্বশেষ ৫০০টি পোস্টের রেকর্ড সেভ রাখা (যাতে একই পোস্ট দুবার না যায়)
   const updatedHistory = Array.from(historySet).slice(-500);
   fs.writeFileSync(HISTORY_FILE, JSON.stringify(updatedHistory, null, 2), 'utf8');
   console.log('Saved updated posted_history.json');
