@@ -1,8 +1,6 @@
 name: Auto Post to Doinik Somaj
 
 on:
-  schedule:
-    - cron: '0,30 2-18 * * *' # বাংলাদেশ সময় সকাল ৮টা থেকে পরের দিন রাত ১২:৩০ পর্যন্ত প্রতি ৩০ মিনিটে
   workflow_dispatch:
 
 permissions:
